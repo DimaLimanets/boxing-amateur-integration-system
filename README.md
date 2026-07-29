@@ -68,3 +68,5 @@ cd mobile-client
 npx expo start
 ```
 *Scan the generated terminal QR code using your iPhone Camera app or the Android Expo Go application.*
+
+

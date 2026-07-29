@@ -1,44 +1,145 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
+import os
 import math
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel
+from dotenv import load_dotenv
+from datetime import date
 
-app = FastAPI(title="Boxing Alberta Integration API")
+# Load the secret connection URL from our .env file
+load_dotenv()
+DATABASE_URL = os.getenv("DATABASE_URL")
 
-# Define what data a fighter profile MUST contain
-class Fighter(BaseModel):
-    id: str
+app = FastAPI(title="Boxing Amateur Integration API")
+
+# Helper function to connect to the Neon PostgreSQL database engine safely
+def get_db_connection():
+    try:
+        # Strip away strict modern channel binding query parameters if they exist
+        cleaned_url = DATABASE_URL.split("&channel_binding=")[0]
+        
+        # Connect with a strict 5-second timeout so your app never freezes up
+        conn = psycopg2.connect(cleaned_url, cursor_factory=RealDictCursor, connect_timeout=5)
+        return conn
+    except Exception as e:
+        print(f"Database Connection Error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to connect to the cloud database: {str(e)}"
+        )
+
+# Define schemas for input validation
+class GymRegister(BaseModel):
     name: str
-    wins: int
-    losses: int
-    draws: int
+    coach_name: str
+    email: str
+    latitude: float
+    longitude: float
+
+class FighterRegister(BaseModel):
+    gym_id: int
+    name: str
+    bluebook_number: str
+    boxrec_url: str = None
     weight_kg: float
+    medical_expiry_date: date
+    license_expiry_date: date
 
-# Root test route to make sure the server is alive
+# 1. Base Status Route
 @app.get("/")
-def read_root():
-    return {"status": "Boxing API is online", "region": "Alberta, Canada"}
-
-# A test matchmaking endpoint using our logarithmic efficiency formula
-@app.post("/matchmake/calculate-score")
-def calculate_matchmaker_score(fighter: Fighter):
-    total_bouts = fighter.wins + fighter.losses + fighter.draws
-    
-    # Calculate the win/loss efficiency ratio safely
-    if total_bouts == 0:
-        ratio = 0.0
-    else:
-        ratio = (fighter.wins + (0.5 * fighter.draws)) / (total_bouts + 1)
-    
-    # Logarithmic curve factor to protect safety based on pure experience
-    experience_factor = math.log(total_bouts + 1)
-    
-    # Final structured score (60% weight on ratio performance, 40% on experience)
-    matchmaker_score = (0.6 * ratio) + (0.4 * experience_factor)
-    
+def check_system_status():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT version();")
+    db_version = cursor.fetchone()
+    cursor.close()
+    conn.close()
     return {
-        "fighter_name": fighter.name,
-        "total_bouts": total_bouts,
-        "efficiency_ratio": round(ratio, 3),
-        "experience_factor": round(experience_factor, 3),
-        "final_matchmaker_score": round(matchmaker_score, 3)
+        "status": "Online",
+        "system": "Boxing Amateur Integration System",
+        "database_connected": True,
+        "cloud_engine": db_version["version"]
     }
+
+# 2. Gym Registration Route
+@app.post("/gyms/register")
+def register_new_gym(gym: GymRegister):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        query = """
+            INSERT INTO gyms (name, coach_name, email, location_coords)
+            VALUES (%s, %s, %s, ST_MakePoint(%s, %s)::geography)
+            RETURNING id, name, coach_name, email;
+        """
+        cursor.execute(query, (gym.name, gym.coach_name, gym.email, gym.longitude, gym.latitude))
+        new_gym = cursor.fetchone()
+        conn.commit()
+        return {"message": "Gym registered successfully", "gym": new_gym}
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="A gym with this email is already registered.")
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
+# 3. Fighter Registration Route
+@app.post("/fighters/register")
+def register_new_fighter(fighter: FighterRegister):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        query = """
+            INSERT INTO fighters (
+                gym_id, name, bluebook_number, boxrec_url, 
+                weight_kg, medical_expiry_date, license_expiry_date
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, name, bluebook_number, medical_expiry_date, is_verified;
+        """
+        cursor.execute(query, (
+            fighter.gym_id, fighter.name, fighter.bluebook_number, 
+            fighter.boxrec_url, fighter.weight_kg, 
+            fighter.medical_expiry_date, fighter.license_expiry_date
+        ))
+        new_fighter = cursor.fetchone()
+        conn.commit()
+        return {"message": "Fighter profile created successfully", "fighter": new_fighter}
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="A fighter with this Blue Book number already exists.")
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+# Define what data is needed to check for nearby clubs
+@app.get("/gyms/nearby")
+def get_nearby_gyms(event_lat: float, event_lon: float, radius_km: float = 50.0):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        # PostGIS query calculates distance in meters over a sphere, so we divide by 1000 for KM
+        query = """
+            SELECT id, name, coach_name, email,
+                   ST_Distance(location_coords, ST_MakePoint(%s, %s)::geography) / 1000.0 AS distance_km
+            FROM gyms
+            WHERE ST_DWithin(location_coords, ST_MakePoint(%s, %s)::geography, %s * 1000.0)
+            ORDER BY distance_km ASC;
+        """
+        cursor.execute(query, (event_lon, event_lat, event_lon, event_lat, radius_km))
+        nearby_clubs = cursor.fetchall()
+        return {"event_location": {"lat": event_lat, "lon": event_lon}, "radius_limit_km": radius_km, "gyms_found": nearby_clubs}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
