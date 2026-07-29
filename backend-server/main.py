@@ -3,13 +3,17 @@ import math
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
-from datetime import date
+from datetime import date, datetime, timedelta
+import bcrypt
+import jwt
 
 # Load the secret connection URL from our .env file
 load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
+SECRET_KEY = os.getenv("JWT_SECRET", "super-secret-alberta-boxing-key-12345") # Fallback secret
+ALGORITHM = "HS256"
 
 app = FastAPI(title="Boxing Amateur Integration API")
 
@@ -30,6 +34,17 @@ def get_db_connection():
         )
 
 # Define schemas for input validation
+class UserRegister(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    role: str = "coach"  # Defaults to club coach
+    gym_id: int = None
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
 class GymRegister(BaseModel):
     name: str
     coach_name: str
@@ -45,6 +60,60 @@ class FighterRegister(BaseModel):
     weight_kg: float
     medical_expiry_date: date
     license_expiry_date: date
+
+# --- AUTHENTICATION ENDPOINTS ---
+
+# User Registration (hashes the password before storing it)
+@app.post("/auth/register", status_code=status.HTTP_201_CREATED)
+def register_user(user: UserRegister):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    hashed_password = bcrypt.hashpw(user.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+    try:
+        query = """
+            INSERT INTO users (name, email, password_hash, role, gym_id)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id, name, email, role;
+        """
+        cursor.execute(query, (user.name, user.email, hashed_password, user.role, user.gym_id))
+        new_user = cursor.fetchone()
+        conn.commit()
+        return {"message": "User account created successfully", "user": new_user}
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="An account with this email already exists.")
+    finally:
+        cursor.close()
+        conn.close()
+
+# User Login (returns a signed JWT valid for 24 hours)
+@app.post("/auth/login")
+def login_user(user: UserLogin):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT * FROM users WHERE email = %s;", (user.email,))
+    db_user = cursor.fetchone()
+
+    cursor.close()
+    conn.close()
+
+    if not db_user or not bcrypt.checkpw(user.password.encode('utf-8'), db_user['password_hash'].encode('utf-8')):
+        raise HTTPException(status_code=401, detail="Invalid email or password credentials")
+
+    expiration = datetime.utcnow() + timedelta(hours=24)
+    token_data = {
+        "user_id": db_user["id"],
+        "email": db_user["email"],
+        "role": db_user["role"],
+        "gym_id": db_user["gym_id"],
+        "exp": expiration
+    }
+
+    token = jwt.encode(token_data, SECRET_KEY, algorithm=ALGORITHM)
+    return {"access_token": token, "token_type": "bearer", "role": db_user["role"]}
 
 # 1. Base Status Route
 @app.get("/")
